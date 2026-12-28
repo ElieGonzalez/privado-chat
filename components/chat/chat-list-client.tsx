@@ -265,7 +265,7 @@ export function ChatListClient({
                 <li key={conv.id}>
                   <Link
                     href={`/chat/${conv.id}`}
-                    prefetch={true}
+                    prefetch={false}
                     className="flex items-center gap-3.5 rounded-2xl px-3 py-3 transition-colors hover:bg-zinc-900/80 active:bg-zinc-800/80"
                   >
                     <div

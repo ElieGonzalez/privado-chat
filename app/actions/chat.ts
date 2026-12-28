@@ -173,6 +173,9 @@ export async function sendMessageAction(input: {
     };
   }
 
+  revalidatePath("/chat");
+  revalidatePath(`/chat/${parsed.data.conversationId}`);
+
   // Dispatch Web Push notifications after returning the response so sending stays instant
   after(async () => {
     try {

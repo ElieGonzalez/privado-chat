@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth/session";
 import type { ConversationKeyRecord } from "@/lib/chat/types";
+import { createAdminClient } from "@/lib/supabase/admin";
 import type { Json } from "@/lib/supabase/database.types";
 import { createClient } from "@/lib/supabase/server";
 
@@ -109,19 +110,46 @@ export async function saveConversationKeysAction(input: {
 
   const supabase = await createClient();
 
-  const rows = parsed.data.keys.map((k) => ({
-    conversation_id: parsed.data.conversationId,
-    user_id: k.user_id,
-    encrypted_key: k.encrypted_key,
-    sender_public_key: k.sender_public_key,
-    iv: k.iv,
-    key_version: 1,
-  }));
+  // Verify caller is a member and load authorized member IDs via RLS-protected client
+  const { data: members } = await supabase
+    .from("conversation_members")
+    .select("user_id")
+    .eq("conversation_id", parsed.data.conversationId);
 
-  await supabase.from("conversation_keys").upsert(rows, {
-    onConflict: "conversation_id,user_id",
-    ignoreDuplicates: true,
-  });
+  const memberIdSet = new Set((members ?? []).map((m) => m.user_id));
+  if (!memberIdSet.has(userId)) {
+    return { ok: false, myKey: null };
+  }
+
+  const validRows = parsed.data.keys
+    .filter((k) => memberIdSet.has(k.user_id))
+    .map((k) => ({
+      conversation_id: parsed.data.conversationId,
+      user_id: k.user_id,
+      encrypted_key: k.encrypted_key,
+      sender_public_key: k.sender_public_key,
+      iv: k.iv,
+      key_version: 1,
+    }));
+
+  if (validRows.length === 0) {
+    return { ok: false, myKey: null };
+  }
+
+  // Use admin client after membership verification because PostgreSQL
+  // INSERT ... ON CONFLICT DO NOTHING evaluates SELECT RLS across all rows,
+  // while SELECT on conversation_keys is strictly scoped to user_id = auth.uid().
+  const admin = createAdminClient();
+  const { error: upsertError } = await admin
+    .from("conversation_keys")
+    .upsert(validRows, {
+      onConflict: "conversation_id,user_id",
+      ignoreDuplicates: true,
+    });
+
+  if (upsertError) {
+    return { ok: false, myKey: null };
+  }
 
   const { data: myKey } = await supabase
     .from("conversation_keys")
@@ -133,4 +161,25 @@ export async function saveConversationKeysAction(input: {
     .maybeSingle();
 
   return { ok: Boolean(myKey), myKey: myKey ?? null };
+}
+
+export async function getMyConversationKeyAction(
+  conversationId: string,
+): Promise<ConversationKeyRecord | null> {
+  const { userId } = await requireAuth();
+  if (!z.string().uuid().safeParse(conversationId).success) {
+    return null;
+  }
+
+  const supabase = await createClient();
+  const { data } = await supabase
+    .from("conversation_keys")
+    .select(
+      "conversation_id, user_id, encrypted_key, sender_public_key, iv, key_version",
+    )
+    .eq("conversation_id", conversationId)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  return data ?? null;
 }

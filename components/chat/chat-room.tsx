@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowLeft, Check, Clock, Lock, Send, Users } from "lucide-react";
 import { sendMessageAction } from "@/app/actions/chat";
 import {
+  getMyConversationKeyAction,
   saveConversationKeysAction,
   saveE2eePublicKeyAction,
 } from "@/app/actions/e2ee";
@@ -20,7 +21,6 @@ import {
   encryptMessageText,
   generateIdentityKeyPair,
   generateRawConversationKeyBytes,
-  importConversationAesKey,
   isEncryptedContent,
   loadLocalIdentity,
   unwrapConversationKey,
@@ -162,15 +162,14 @@ export function ChatRoom({ conversation, currentUserId }: ChatRoomProps) {
               keys: wrappedList,
             });
 
-            if (saved.myKey) {
+            // Never encrypt with an unsaved ephemeral key — only activate E2EE if persisted in DB
+            if (saved.ok && saved.myKey) {
               convKey = await unwrapConversationKey({
                 encrypted_key: saved.myKey.encrypted_key,
                 sender_public_key: saved.myKey.sender_public_key,
                 iv: saved.myKey.iv,
                 myPrivateJwk: local.privateJwk,
               });
-            } else {
-              convKey = await importConversationAesKey(rawBytes);
             }
           }
         }
@@ -253,13 +252,39 @@ export function ChatRoom({ conversation, currentUserId }: ChatRoomProps) {
           async (payload) => {
             const incoming = payload.new as ChatMessage;
 
-            if (isEncryptedContent(incoming.content) && aesKeyRef.current) {
-              const plain = await decryptMessageText(
-                aesKeyRef.current,
-                incoming.content,
-              );
-              if (active) {
-                setDecryptedMap((prev) => ({ ...prev, [incoming.id]: plain }));
+            if (isEncryptedContent(incoming.content)) {
+              let keyToUse = aesKeyRef.current;
+
+              // If peer just created conversation_keys after we opened the room, fetch & unwrap now
+              if (!keyToUse) {
+                try {
+                  const [local, myKey] = await Promise.all([
+                    loadLocalIdentity(currentUserId),
+                    getMyConversationKeyAction(conversation.id),
+                  ]);
+                  if (local && myKey) {
+                    keyToUse = await unwrapConversationKey({
+                      encrypted_key: myKey.encrypted_key,
+                      sender_public_key: myKey.sender_public_key,
+                      iv: myKey.iv,
+                      myPrivateJwk: local.privateJwk,
+                    });
+                    aesKeyRef.current = keyToUse;
+                    if (active) setE2eeActive(true);
+                  }
+                } catch {
+                  // Ignore unwrap failure
+                }
+              }
+
+              if (keyToUse) {
+                const plain = await decryptMessageText(
+                  keyToUse,
+                  incoming.content,
+                );
+                if (active) {
+                  setDecryptedMap((prev) => ({ ...prev, [incoming.id]: plain }));
+                }
               }
             }
 
@@ -292,6 +317,61 @@ export function ChatRoom({ conversation, currentUserId }: ChatRoomProps) {
       if (channel) {
         void supabase.removeChannel(channel);
       }
+    };
+  }, [conversation.id, currentUserId]);
+
+  // Re-fetch missed messages when returning to the PWA from iPhone background
+  useEffect(() => {
+    const supabase = createClient();
+    let active = true;
+
+    async function syncMissedMessages() {
+      if (document.visibilityState !== "visible") return;
+      const { data } = await supabase
+        .from("messages")
+        .select("id, conversation_id, sender_id, content, created_at")
+        .eq("conversation_id", conversation.id)
+        .order("created_at", { ascending: false })
+        .limit(50);
+
+      if (!active || !data || data.length === 0) return;
+
+      const fresh = [...data].reverse();
+      if (aesKeyRef.current) {
+        const enc = fresh.filter((m) => isEncryptedContent(m.content));
+        if (enc.length > 0) {
+          const entries = await Promise.all(
+            enc.map(async (m) => [
+              m.id,
+              await decryptMessageText(aesKeyRef.current!, m.content),
+            ]),
+          );
+          if (active) {
+            setDecryptedMap((prev) => ({
+              ...prev,
+              ...Object.fromEntries(entries),
+            }));
+          }
+        }
+      }
+
+      if (!active) return;
+      setMessages((prev) => {
+        const byId = new Map(prev.map((m) => [m.id, m]));
+        for (const msg of fresh) {
+          byId.set(msg.id, msg);
+        }
+        return Array.from(byId.values()).sort(
+          (a, b) =>
+            new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
+        );
+      });
+    }
+
+    document.addEventListener("visibilitychange", syncMissedMessages);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", syncMissedMessages);
     };
   }, [conversation.id]);
 
@@ -385,7 +465,7 @@ export function ChatRoom({ conversation, currentUserId }: ChatRoomProps) {
       <header className="relative z-30 flex shrink-0 items-center gap-3 border-b border-zinc-800/80 bg-zinc-950 px-3 pt-[calc(env(safe-area-inset-top)+0.875rem)] pb-3">
         <Link
           href="/chat"
-          prefetch={true}
+          prefetch={false}
           aria-label="Volver a la lista de chats"
           className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-zinc-200 transition-colors hover:bg-zinc-900 active:bg-zinc-800"
         >
